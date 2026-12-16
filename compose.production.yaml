@@ -1,0 +1,294 @@
+# Production: the whole application on one machine, from published images.
+#
+#   docker compose -f compose.production.yaml up -d
+#
+# This file and .env.production (from .env.production.example) are all a
+# server needs: every service is an image, and every configuration file
+# (Caddy, Postgres, Valkey, Fluent Bit) is inline below.
+#
+#   - caddy: HTTPS for the two sites, certificates included: the pages at
+#     WEB_BASE_URL and the API at API_BASE_URL. The only public ports.
+#   - web, api: trriplejay/pixelpace-web and trriplejay/pixelpace-api.
+#   - migrate: applies the API version's migrations (its image carries the
+#     API image's tag), then exits; the API starts only after it succeeds.
+#   - postgres, valkey: the data and the live race fan-out.
+#   - backup: a nightly pg_dump into ./backups, copied off-site.
+#   - logs: every service logs to Fluent Bit (127.0.0.1:24224 on this host),
+#     which forwards to the syslog server in .env.production.
+#
+# Settings come from .env.production, which every service reads as its
+# environment; the values that are facts of this stack are set below. The
+# image tags default to latest; pin a release from the shell, e.g.
+#   PIXELPACE_API_TAG=sha-6a7d038 PIXELPACE_WEB_TAG=sha-1b2c3d4 docker compose -f compose.production.yaml up -d
+# (compose reads these two from the shell, not from .env.production).
+#
+# Update to the newest images with
+#   docker compose -f compose.production.yaml pull && docker compose -f compose.production.yaml up -d
+name: pixelpace
+
+x-env: &env
+  env_file:
+    - path: .env.production
+      required: true
+
+# Docker sends each container's output to Fluent Bit on this host. Async: a
+# container starts, and keeps running, while Fluent Bit is down, buffering
+# what it can. `docker logs` still works (Docker keeps a local copy).
+x-logging: &logging
+  driver: fluentd
+  options:
+    fluentd-address: "127.0.0.1:24224"
+    fluentd-async: "true"
+    tag: "pixelpace.{{.Name}}"
+
+services:
+  caddy:
+    <<: *env
+    image: caddy:2.11-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    configs:
+      - source: Caddyfile
+        target: /etc/caddy/Caddyfile
+    volumes:
+      # Certificates and ACME account: keep these volumes, or Caddy re-issues
+      # on every start and can hit Let's Encrypt's rate limits.
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - web
+      - api
+    restart: unless-stopped
+    logging: *logging
+
+  # The pages. They call the API at API_BASE_URL from the browser; this
+  # container only checks the API's health over the network.
+  web:
+    <<: *env
+    image: trriplejay/pixelpace-web:${PIXELPACE_WEB_TAG:-latest}
+    environment:
+      APP_ENV: production
+      PORT: "8080"
+      API_HEALTH_URL: http://api:8081/health
+    # No published port (only Caddy reaches it) and no depends_on: it serves
+    # pages whether or not the API is up.
+    restart: unless-stopped
+    logging: *logging
+
+  api:
+    <<: *env
+    image: trriplejay/pixelpace-api:${PIXELPACE_API_TAG:-latest}
+    environment:
+      APP_ENV: production
+      PORT: "8081"
+      # Configured from the environment alone.
+      CONFIG_FILE: ""
+      VALKEY_ADDR: valkey:6379
+      # Caddy is the one proxy in front of the API, so the client address in
+      # X-Forwarded-For is trusted for rate limiting and session metadata.
+      TRUSTED_PROXY_COUNT: "1"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      valkey:
+        condition: service_healthy
+    # The API drains in-flight requests and race starts for up to 30s.
+    stop_grace_period: 35s
+    restart: unless-stopped
+    logging: *logging
+
+  # One-shot on every `up`: applies pending migrations, then exits (a no-op at
+  # head). Take a backup first before an upgrade with risky migrations:
+  #   docker compose -f compose.production.yaml exec backup backup-once
+  migrate:
+    <<: *env
+    image: trriplejay/pixelpace-api-migrate:${PIXELPACE_API_TAG:-latest}
+    entrypoint: ["sh", "-c", 'exec migrate -path /migrations -database "$$DATABASE_URL" up']
+    depends_on:
+      postgres:
+        condition: service_healthy
+    logging: *logging
+
+  postgres:
+    <<: *env
+    image: postgres:17-alpine
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
+    environment:
+      POSTGRES_USER: pixelpace
+      POSTGRES_DB: pixelpace
+    configs:
+      - source: postgresql.conf
+        target: /etc/postgresql/postgresql.conf
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pixelpace -d pixelpace"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    # Give Postgres time to checkpoint cleanly on shutdown.
+    stop_grace_period: 60s
+    restart: unless-stopped
+    logging: *logging
+
+  valkey:
+    image: valkey/valkey:9-alpine
+    command: ["valkey-server", "/usr/local/etc/valkey/valkey.conf"]
+    configs:
+      - source: valkey.conf
+        target: /usr/local/etc/valkey/valkey.conf
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+    logging: *logging
+
+  # Nightly pg_dump into ./backups (next to this file), copied off-site when
+  # BACKUP_S3_BUCKET is set. Take one now with:
+  #   docker compose -f compose.production.yaml exec backup backup-once
+  backup:
+    <<: *env
+    image: trriplejay/pixelpace-backup:latest
+    volumes:
+      - ./backups:/backups
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    logging: *logging
+
+  # Receives every other service's logs and forwards them to the syslog server
+  # at PIXELPACE_SYSLOG_HOST:PIXELPACE_SYSLOG_PORT over UDP. Published on this
+  # host's loopback only, for the Docker daemon. Its own output stays local.
+  logs:
+    <<: *env
+    image: fluent/fluent-bit:5.2
+    command: ["/fluent-bit/bin/fluent-bit", "-c", "/fluent-bit/etc/pixelpace.conf"]
+    configs:
+      - source: fluent-bit.conf
+        target: /fluent-bit/etc/pixelpace.conf
+    ports:
+      - "127.0.0.1:24224:24224"
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+configs:
+  # Caddy reads the two URLs from its environment.
+  Caddyfile:
+    content: |
+      # HTTPS for both sites. Caddy replaces any X-Forwarded-For a client
+      # sends with the client's real address (TRUSTED_PROXY_COUNT=1).
+      # WebSocket upgrades pass through reverse_proxy unchanged.
+      {$$WEB_BASE_URL} {
+      	reverse_proxy web:8080
+      }
+
+      {$$API_BASE_URL} {
+      	reverse_proxy api:8081
+      }
+
+  # Identical to postgres/postgresql.conf (compose_test.go checks).
+  postgresql.conf:
+    content: |
+      # Postgres server settings for the PixelPace stacks. compose.development.yaml
+      # mounts this file; compose.production.yaml carries an identical inline copy
+      # (compose_test.go checks they match), so edit both. The
+      # database is small and shares its machine with the app, so the settings are
+      # modest; raise shared_buffers and work_mem on a bigger host.
+
+      # The container is reachable only on the stack's private network; access is
+      # still controlled by pg_hba.conf in the data directory (password auth).
+      listen_addresses = '*'
+      port = 5432
+
+      # The API pools at most DB_MAX_CONNS (default 25) per instance.
+      max_connections = 100
+
+      shared_buffers = 128MB
+      effective_cache_size = 512MB
+      work_mem = 4MB
+      maintenance_work_mem = 64MB
+
+      # Durability: keep the defaults that guarantee committed data survives a crash.
+      fsync = on
+      synchronous_commit = on
+      full_page_writes = on
+      wal_level = replica
+      max_wal_size = 1GB
+      min_wal_size = 80MB
+      checkpoint_completion_target = 0.9
+
+      # Logging goes to stderr, which Docker collects.
+      log_destination = 'stderr'
+      logging_collector = off
+      log_min_duration_statement = 500ms
+      log_line_prefix = '%m [%p] %q%u@%d '
+      log_timezone = 'UTC'
+
+      timezone = 'UTC'
+      datestyle = 'iso, mdy'
+      default_text_search_config = 'pg_catalog.english'
+  # Identical to valkey/valkey.conf (compose_test.go checks).
+  valkey.conf:
+    content: |
+      # Valkey settings for the PixelPace stacks. compose.development.yaml mounts
+      # this file; compose.production.yaml carries an identical inline copy
+      # (compose_test.go checks they match), so edit both.
+      #
+      # The API uses Valkey for pub/sub only (race:<id> channels carrying live race
+      # events between API instances); nothing is stored. So persistence is off and
+      # memory is bounded.
+
+      # Reachable only on the stack's private network: no port is published outside
+      # the dev override, and only the API connects.
+      bind * -::*
+      protected-mode no
+      port 6379
+
+      # No RDB snapshots, no append-only file: there is no data to keep.
+      save ""
+      appendonly no
+
+      # Pub/sub needs little memory; refuse writes rather than grow without bound.
+      maxmemory 64mb
+      maxmemory-policy noeviction
+
+      # A subscriber that falls this far behind is disconnected; the API's
+      # WebSocket clients reconnect and replay.
+      client-output-buffer-limit pubsub 32mb 8mb 60
+
+      loglevel notice
+  fluent-bit.conf:
+    content: |
+      [SERVICE]
+          Flush        1
+          Log_Level    warn
+
+      [INPUT]
+          Name         forward
+          Listen       0.0.0.0
+          Port         24224
+
+      [OUTPUT]
+          Name                syslog
+          Match               *
+          Host                $${PIXELPACE_SYSLOG_HOST}
+          Port                $${PIXELPACE_SYSLOG_PORT}
+          Mode                udp
+          Syslog_Format       rfc5424
+          Syslog_Maxsize      2048
+          Syslog_Appname_Key  container_name
+          Syslog_Message_Key  log
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:

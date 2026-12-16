@@ -1,0 +1,10 @@
+# Production secrets (copy .env.production.example)
+.env.production
+# Personal development overrides (optional, read after .env.development)
+.env.development.local
+
+# Database backups taken by the production stack
+backups/
+
+# OS metadata
+.DS_Store
