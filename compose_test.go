@@ -32,6 +32,7 @@ type build struct {
 type service struct {
 	Image       string             `yaml:"image"`
 	Build       *build             `yaml:"build"`
+	Command     []string           `yaml:"command"`
 	EnvFile     []envFile          `yaml:"env_file"`
 	Environment map[string]string  `yaml:"environment"`
 	Ports       []string           `yaml:"ports"`
@@ -199,8 +200,16 @@ func TestDevelopmentStack(t *testing.T) {
 	requireDependsOn(t, c, "api", "valkey", "service_healthy")
 	requireDependsOn(t, c, "api", "smtp4dev", "service_started")
 	requireDependsOn(t, c, "migrate", "postgres", "service_healthy")
-	if !slices.Contains(c.Services["migrate"].Volumes, "../pixelpace-api/db/migrations:/migrations:ro") {
-		t.Errorf("migrate does not mount the API checkout's migrations: %v", c.Services["migrate"].Volumes)
+	// migrate is the API's own subcommand, run from the checkout.
+	m := c.Services["migrate"]
+	if m.Build == nil || m.Build.Context != "../pixelpace-api" || m.Build.Dockerfile != "Dockerfile.dev" {
+		t.Errorf("migrate build = %+v, want the API checkout's Dockerfile.dev", m.Build)
+	}
+	if !slices.Contains(m.Volumes, "../pixelpace-api:/src") {
+		t.Errorf("migrate does not mount the API checkout at /src: %v", m.Volumes)
+	}
+	if want := []string{"go", "run", "./cmd/api", "migrate", "up"}; !slices.Equal(m.Command, want) {
+		t.Errorf("migrate command = %q, want %q", m.Command, want)
 	}
 	if len(c.Services["web"].DependsOn) != 0 {
 		t.Errorf("web depends on %v; it must start (and serve pages) without the API", c.Services["web"].DependsOn)
@@ -254,7 +263,7 @@ func TestProductionStack(t *testing.T) {
 	images := map[string]string{
 		"web":     "trriplejay/pixelpace-web:${PIXELPACE_WEB_TAG:-latest}",
 		"api":     "trriplejay/pixelpace-api:${PIXELPACE_API_TAG:-latest}",
-		"migrate": "trriplejay/pixelpace-api-migrate:${PIXELPACE_API_TAG:-latest}",
+		"migrate": "trriplejay/pixelpace-api:${PIXELPACE_API_TAG:-latest}",
 		"backup":  "trriplejay/pixelpace-backup:latest",
 	}
 	for _, name := range names(c) {
@@ -303,6 +312,18 @@ func TestProductionStack(t *testing.T) {
 
 	requireDependsOn(t, c, "api", "migrate", "service_completed_successfully")
 	requireDependsOn(t, c, "migrate", "postgres", "service_healthy")
+	// migrate runs the API image itself, so the migrations always match the
+	// API version that starts after it.
+	m := c.Services["migrate"]
+	if m.Image != c.Services["api"].Image {
+		t.Errorf("migrate image %q differs from api image %q", m.Image, c.Services["api"].Image)
+	}
+	if want := []string{"migrate", "up"}; !slices.Equal(m.Command, want) {
+		t.Errorf("migrate command = %q, want %q", m.Command, want)
+	}
+	if got, ok := m.Environment["CONFIG_FILE"]; !ok || got != "" {
+		t.Errorf("migrate CONFIG_FILE = %q (set %v), want empty: configured from .env.production alone", got, ok)
+	}
 	if _, ok := c.Services["web"].DependsOn["api"]; ok {
 		t.Error("web depends on api; it must serve pages while the API is down")
 	}

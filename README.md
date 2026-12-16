@@ -33,15 +33,16 @@ docker compose -f compose.development.yaml down           # add -v to wipe the d
 | smtp4dev | http://localhost:5000 (SMTP on 2525) | Catches every email the API sends, such as verification links |
 | postgres | localhost:5432 (`pixelpace`/`pixelpace`) | For psql or a GUI; data persists in the `pixelpace-dev_pgdata` volume |
 | valkey | localhost:6379 | |
-| migrate | | Applies `../pixelpace-api/db/migrations` on every `up`, before the API starts |
+| migrate | | Runs the API checkout's `api migrate up` (`go run`) on every `up`, before the API starts |
 
 Every port is bound to 127.0.0.1. Settings come from `.env.development`, which is committed and holds development-only values. To change something just for yourself, such as Concept2 credentials, put it in `.env.development.local` (gitignored). Values there override `.env.development`.
 
 Run a pending migration by hand, or roll one back:
 
 ```sh
-docker compose -f compose.development.yaml run --rm migrate                       # up
-docker compose -f compose.development.yaml run --rm --entrypoint sh migrate -c 'migrate -path /migrations -database "$DATABASE_URL" down 1'
+docker compose -f compose.development.yaml run --rm migrate                                       # up
+docker compose -f compose.development.yaml run --rm migrate go run ./cmd/api migrate down 1       # roll back one
+docker compose -f compose.development.yaml run --rm migrate go run ./cmd/api migrate version
 ```
 
 ## Production
@@ -62,7 +63,7 @@ Point the DNS for `WEB_BASE_URL` and `API_BASE_URL` (e.g. `pixelpace.app` and `a
 | caddy | `caddy:2.11-alpine` | HTTPS for both sites. It publishes the only public ports (80 and 443, plus 443/udp for HTTP/3) |
 | web | `trriplejay/pixelpace-web` | Page shells. It serves them whether or not the API is up |
 | api | `trriplejay/pixelpace-api` | The API. It starts only after migrate succeeds |
-| migrate | `trriplejay/pixelpace-api-migrate` | Applies pending migrations on every `up`, then exits. Same tag as the API |
+| migrate | `trriplejay/pixelpace-api` | The API image's `migrate up`: applies pending migrations on every `up`, then exits. The migrations are built into the image, so they always match the API version |
 | postgres | `postgres:17-alpine` | The database, in the `pixelpace_pgdata` volume |
 | valkey | `valkey/valkey:9-alpine` | Live race fan-out (pub/sub only) |
 | backup | `trriplejay/pixelpace-backup` | A pg_dump each day at `BACKUP_TIME` into `./backups`, copied to S3-compatible storage when `BACKUP_S3_BUCKET` is set |
@@ -73,6 +74,8 @@ Day to day:
 ```sh
 docker compose -f compose.production.yaml pull && docker compose -f compose.production.yaml up -d   # update to the newest images (migrations run first)
 docker compose -f compose.production.yaml exec backup backup-once                                   # take a backup now
+docker compose -f compose.production.yaml run --rm migrate migrate version                          # schema version (exits 1 if a migration failed half-way)
+docker compose -f compose.production.yaml run --rm migrate migrate down 1                           # roll back one migration (stop api first)
 docker compose -f compose.production.yaml logs -f api                                               # local copy of the logs
 PIXELPACE_API_TAG=sha-abc1234 PIXELPACE_WEB_TAG=sha-def5678 docker compose -f compose.production.yaml up -d   # pin (or roll back to) a release
 ```

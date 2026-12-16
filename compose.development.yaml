@@ -14,7 +14,7 @@
 #   - web: ../pixelpace-web, run by air: every Go, template, CSS or JS change
 #     rebuilds the CSS and the binary and restarts it; reload the browser.
 #     http://localhost:8080
-# migrate applies ../pixelpace-api/db/migrations before the API starts; after
+# migrate runs the API checkout's `api migrate up` before the API starts; after
 # adding a migration, `docker compose -f compose.development.yaml up -d` applies it.
 #
 # Host tools also get, on loopback only: Postgres on 5432 (user, password and
@@ -79,10 +79,16 @@ services:
   # One-shot: applies pending migrations from the API checkout, then exits.
   migrate:
     <<: *env
-    image: migrate/migrate:v4.20.1
+    # The API's own `migrate up`, from the checkout, so a new migration file is
+    # picked up on the next `up` (or `run --rm migrate`).
+    build:
+      context: ../pixelpace-api
+      dockerfile: Dockerfile.dev
+    command: ["go", "run", "./cmd/api", "migrate", "up"]
     volumes:
-      - ../pixelpace-api/db/migrations:/migrations:ro
-    entrypoint: ["sh", "-c", 'exec migrate -path /migrations -database "$$DATABASE_URL" up']
+      - ../pixelpace-api:/src
+      - gomod:/go/pkg/mod
+      - gocache:/root/.cache/go-build
     depends_on:
       postgres:
         condition: service_healthy

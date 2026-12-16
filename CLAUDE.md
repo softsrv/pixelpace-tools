@@ -19,7 +19,7 @@ make test                                               # docker compose config 
 
 | Path | Purpose |
 |---|---|
-| `compose.development.yaml` | Project `pixelpace-dev`. web and api are built from `Dockerfile.dev` in their checkouts and mounted at `/src` (air). Also migrate (mounts `../pixelpace-api/db/migrations`), postgres, valkey and smtp4dev. Every port is on 127.0.0.1. Config files are mounted from `postgres/` and `valkey/` |
+| `compose.development.yaml` | Project `pixelpace-dev`. web and api are built from `Dockerfile.dev` in their checkouts and mounted at `/src` (air). Also migrate (the API checkout's `go run ./cmd/api migrate up`), postgres, valkey and smtp4dev. Every port is on 127.0.0.1. Config files are mounted from `postgres/` and `valkey/` |
 | `.env.development` | Committed, development-only values for every dev service. `.env.development.local` (gitignored, optional) overrides it |
 | `compose.production.yaml` | Project `pixelpace`. caddy, web, api, migrate (automatic, before the API), postgres, valkey, backup, and logs (Fluent Bit). Images only. Every config is inline (`configs: content:`), so a server needs only this file and `.env.production` |
 | `.env.production.example` | Template for the server's `.env.production` (gitignored) |
@@ -32,7 +32,7 @@ make test                                               # docker compose config 
 - The browser loads pages from web and calls the API **directly**: `fetch` with credentials, and the race WebSocket. The web container never proxies. It only serves pages and checks `API_HEALTH_URL` over the network to log when the API is down.
 - The API's session cookies are `SameSite=Lax`, so web and API must be same-site: `localhost:8080` and `localhost:8081` in dev, and `WEB_BASE_URL`/`API_BASE_URL` (e.g. `pixelpace.app` and `api.pixelpace.app`) in production. The API allows only `WEB_BASE_URL`'s origin, plus `CORS_ALLOWED_ORIGINS`, to send credentialed and state-changing requests.
 - The web app reads `API_URL`, falling back to `API_BASE_URL`, the name the shared env files use.
-- Migrations belong to pixelpace-api. Dev mounts its `db/migrations` into `migrate/migrate`. Production runs `trriplejay/pixelpace-api-migrate`, published with the API image's tags, so `PIXELPACE_API_TAG` pins both.
+- Migrations belong to pixelpace-api and are embedded in its binary. The migrate service runs that binary's `migrate up` subcommand. In dev it uses `go run` on the checkout. In production it runs the same `trriplejay/pixelpace-api` image and tag as the api service, so the schema always matches the API version. There is no separate migrations image.
 
 ## Rules the guards enforce
 
@@ -50,5 +50,5 @@ make test                                               # docker compose config 
 
 ## Constraints
 
-- Pin image versions: `postgres:17-alpine` (a major upgrade needs a dump and restore), `valkey/valkey:9-alpine`, `migrate/migrate:v4.20.1`, `caddy:2.11-alpine`, `fluent/fluent-bit:5.2`, `rnwood/smtp4dev:v3`. The backup image's `FROM` must match the Postgres major.
+- Pin image versions: `postgres:17-alpine` (a major upgrade needs a dump and restore), `valkey/valkey:9-alpine`, `caddy:2.11-alpine`, `fluent/fluent-bit:5.2`, `rnwood/smtp4dev:v3`. The backup image's `FROM` must match the Postgres major.
 - No secrets in the repository. `.env.development` holds development-only values; real ones go in `.env.development.local` or `.env.production`.
