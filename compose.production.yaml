@@ -9,8 +9,8 @@
 #   - caddy: HTTPS for the two sites, certificates included: the pages at
 #     WEB_BASE_URL and the API at API_BASE_URL. The only public ports.
 #   - web, api: trriplejay/pixelpace-web and trriplejay/pixelpace-api.
-#   - migrate: applies the API version's migrations (its image carries the
-#     API image's tag), then exits; the API starts only after it succeeds.
+#   - migrate: the API image's `migrate up` (the migrations are built into
+#     it), then exits; the API starts only after it succeeds.
 #   - postgres, valkey: the data and the live race fan-out.
 #   - backup: a nightly pg_dump into ./backups, copied off-site.
 #   - logs: every service logs to Fluent Bit (127.0.0.1:24224 on this host),
@@ -99,13 +99,18 @@ services:
     restart: unless-stopped
     logging: *logging
 
-  # One-shot on every `up`: applies pending migrations, then exits (a no-op at
-  # head). Take a backup first before an upgrade with risky migrations:
+  # One-shot on every `up`: the API image's own `migrate up` (the migrations
+  # are built into it, so they always match the API version), then exits; a
+  # no-op at head. If it fails, the API doesn't start. Take a backup first
+  # before an upgrade with risky migrations:
   #   docker compose -f compose.production.yaml exec backup backup-once
   migrate:
     <<: *env
-    image: trriplejay/pixelpace-api-migrate:${PIXELPACE_API_TAG:-latest}
-    entrypoint: ["sh", "-c", 'exec migrate -path /migrations -database "$$DATABASE_URL" up']
+    image: trriplejay/pixelpace-api:${PIXELPACE_API_TAG:-latest}
+    command: ["migrate", "up"]
+    environment:
+      APP_ENV: production
+      CONFIG_FILE: ""
     depends_on:
       postgres:
         condition: service_healthy
